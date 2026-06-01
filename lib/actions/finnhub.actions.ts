@@ -179,3 +179,95 @@ export const searchStocks = cache(async (query?: string): Promise<StockWithWatch
   }
 });
 
+export interface QuoteData {
+  symbol: string;
+  price: number | null;
+  changePercent: number | null;
+  marketCap: number | null;
+}
+
+export async function getQuote(symbol: string): Promise<QuoteData> {
+  const empty: QuoteData = { symbol, price: null, changePercent: null, marketCap: null };
+  const token = process.env.FINNHUB_API_KEY ?? NEXT_PUBLIC_FINNHUB_API_KEY;
+  if (!token) return empty;
+
+  const sym = encodeURIComponent(symbol);
+  const quoteUrl = `${FINNHUB_BASE_URL}/quote?symbol=${sym}&token=${token}`;
+  const profileUrl = `${FINNHUB_BASE_URL}/stock/profile2?symbol=${sym}&token=${token}`;
+
+  const [quoteRes, profileRes] = await Promise.all([
+    fetchJSON<{ c?: number; dp?: number }>(quoteUrl, 60).catch((e) => {
+      console.warn('getQuote: /quote failed for', symbol, e);
+      return null;
+    }),
+    fetchJSON<{ marketCapitalization?: number }>(profileUrl, 3600).catch((e) => {
+      console.warn('getQuote: /profile2 failed for', symbol, e);
+      return null;
+    }),
+  ]);
+
+  return {
+    symbol,
+    price: typeof quoteRes?.c === 'number' && quoteRes.c > 0 ? quoteRes.c : null,
+    changePercent: typeof quoteRes?.dp === 'number' ? quoteRes.dp : null,
+    marketCap:
+      typeof profileRes?.marketCapitalization === 'number' && profileRes.marketCapitalization > 0
+        ? profileRes.marketCapitalization
+        : null,
+  };
+}
+
+
+// ─────────────────────────────────────────────────────────────────────
+// Earnings calendar (for ICS sync)
+// ─────────────────────────────────────────────────────────────────────
+
+export interface EarningsEvent {
+  symbol: string;
+  date: string;
+  hour: 'amc' | 'bmo' | '' | string;
+  epsEstimate: number | null;
+  revenueEstimate: number | null;
+}
+
+interface RawEarningsRow {
+  symbol?: string;
+  date?: string;
+  hour?: string;
+  epsEstimate?: number | null;
+  revenueEstimate?: number | null;
+}
+
+export async function getEarningsCalendar(
+  symbols: string[],
+  fromDate: string,
+  toDate: string
+): Promise<EarningsEvent[]> {
+  const apiKey = process.env.FINNHUB_API_KEY ?? '';
+  if (!apiKey || symbols.length === 0) return [];
+
+  try {
+    const url = `${FINNHUB_BASE_URL}/calendar/earnings?from=${fromDate}&to=${toDate}&token=${apiKey}`;
+    const res = await fetch(url, { next: { revalidate: 3600 } });
+    if (!res.ok) return [];
+
+    const data = (await res.json()) as { earningsCalendar?: RawEarningsRow[] };
+    const all = data.earningsCalendar ?? [];
+
+    const symbolSet = new Set(symbols.map((s) => s.toUpperCase()));
+    return all
+      .filter((e): e is RawEarningsRow & { symbol: string; date: string } =>
+        typeof e.symbol === 'string' && typeof e.date === 'string' && symbolSet.has(e.symbol)
+      )
+      .map((e) => ({
+        symbol: e.symbol,
+        date: e.date,
+        hour: e.hour ?? '',
+        epsEstimate: typeof e.epsEstimate === 'number' ? e.epsEstimate : null,
+        revenueEstimate: typeof e.revenueEstimate === 'number' ? e.revenueEstimate : null,
+      }));
+  } catch (err) {
+    console.warn('getEarningsCalendar: fetch failed', err);
+    return [];
+  }
+}
